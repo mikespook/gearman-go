@@ -44,11 +44,17 @@ func newAgent(net, addr string, worker *Worker) (a *agent, err error) {
 	return
 }
 
+// dialTimeout is net.DialTimeout; replaceable in tests.
+var dialTimeout = net.DialTimeout
+
 func (a *agent) dialer() func(network, address string) (net.Conn, error) {
 	if a.dial != nil {
 		return a.dial
 	}
-	return net.Dial
+	timeout := a.worker.dialTimeout()
+	return func(network, address string) (net.Conn, error) {
+		return dialTimeout(network, address, timeout)
+	}
 }
 
 func (a *agent) Connect() (err error) {
@@ -61,7 +67,7 @@ func (a *agent) Connect() (err error) {
 	a.rw = bufio.NewReadWriter(bufio.NewReader(a.conn),
 		bufio.NewWriter(a.conn))
 	a.down.Store(false)
-	go a.work(a.epoch.Add(1))
+	go a.work(a.epoch.Add(1), a.rw)
 	return
 }
 
@@ -71,7 +77,10 @@ func (a *agent) alive(epoch uint64) bool {
 	return !a.down.Load() && a.epoch.Load() == epoch
 }
 
-func (a *agent) work(epoch uint64) {
+// work reads the connection of epoch through rw, its own reader: never the
+// agent's current rw, which a later reconnect replaces. So two reconnects
+// for one disconnect can never leave two readers on one connection.
+func (a *agent) work(epoch uint64, rw *bufio.ReadWriter) {
 	defer func() {
 		if err := recover(); err != nil {
 			a.worker.err(err.(error))
@@ -83,7 +92,7 @@ func (a *agent) work(epoch uint64) {
 	var err error
 	var data, leftdata []byte
 	for {
-		if data, err = a.read(); err != nil {
+		if data, err = read(rw); err != nil {
 			if opErr, ok := err.(*net.OpError); ok && opErr.Temporary() {
 				continue
 			}
@@ -232,8 +241,9 @@ func (a *agent) reconnect() error {
 		a.conn.Close() // the lost connection
 	}
 	a.conn = conn
-	a.rw = bufio.NewReadWriter(bufio.NewReader(a.conn),
+	rw := bufio.NewReadWriter(bufio.NewReader(a.conn),
 		bufio.NewWriter(a.conn))
+	a.rw = rw
 	epoch := a.epoch.Add(1)
 	a.down.Store(false)
 
@@ -246,19 +256,34 @@ func (a *agent) reconnect() error {
 		a.grab()
 	}
 
-	go a.work(epoch)
+	go a.work(epoch, rw)
 	return nil
 }
 
+// dropConn closes the connection of epoch without closing the agent: the
+// read loop then reports the loss (WorkerDisconnectError, and the Work loop
+// moves on), and a reconnect stays possible. False if that connection is
+// already gone or replaced.
+func (a *agent) dropConn(epoch uint64) bool {
+	a.Lock()
+	defer a.Unlock()
+	if a.conn == nil || a.epoch.Load() != epoch || a.down.Load() {
+		return false
+	}
+	a.down.Store(true)
+	a.conn.Close()
+	return true
+}
+
 // read length bytes from the socket
-func (a *agent) read() (data []byte, err error) {
+func read(rw *bufio.ReadWriter) (data []byte, err error) {
 	n := 0
 
 	tmp := getBuffer(bufferSize)
 	var buf bytes.Buffer
 
 	// read the header so we can get the length of the data
-	if n, err = a.rw.Read(tmp); err != nil {
+	if n, err = rw.Read(tmp); err != nil {
 		return
 	}
 	dl := int(binary.BigEndian.Uint32(tmp[8:12]))
@@ -268,7 +293,7 @@ func (a *agent) read() (data []byte, err error) {
 
 	// read until we receive all the data
 	for buf.Len() < dl+minPacketLength {
-		if n, err = a.rw.Read(tmp); err != nil {
+		if n, err = rw.Read(tmp); err != nil {
 			return buf.Bytes(), err
 		}
 

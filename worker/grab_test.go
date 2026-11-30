@@ -30,6 +30,7 @@ type fakeServer struct {
 	packets  []uint32 // every packet type received, in order
 	results  chan fakeResult
 	silent   atomic.Bool // take grabs without answering them
+	errOnce  atomic.Bool // answer the next grab with ERROR
 }
 
 type fakeJob struct{ handle, fn, data string }
@@ -148,6 +149,10 @@ func (s *fakeServer) serve(c net.Conn) {
 			if s.silent.Load() {
 				break
 			}
+			if s.errOnce.CompareAndSwap(true, false) {
+				c.Write(resPacket(dtError, []byte("ERR_TEST\x00grab refused")))
+				break
+			}
 			if len(s.queue) == 0 {
 				c.Write(resPacket(dtNoJob, nil))
 				break
@@ -246,7 +251,16 @@ func eventually(t *testing.T, what string, cond func() bool) {
 // startWorker runs a OneByOne worker for "fn" on servers.
 func startWorker(t *testing.T, f JobFunc, errs chan<- error, servers ...*fakeServer) *Worker {
 	t.Helper()
+	return startWorkerWith(t, nil, f, errs, servers...)
+}
+
+// startWorkerWith is startWorker with opt applied before Ready.
+func startWorkerWith(t *testing.T, opt func(*Worker), f JobFunc, errs chan<- error, servers ...*fakeServer) *Worker {
+	t.Helper()
 	w := New(OneByOne)
+	if opt != nil {
+		opt(w)
+	}
 	w.ErrorHandler = func(e error) {
 		select {
 		case errs <- e:
@@ -601,5 +615,164 @@ func TestCloseWhileServersSend(t *testing.T) {
 		if strings.Contains(e.Error(), "closed channel") {
 			t.Errorf("error = %v", e)
 		}
+	}
+}
+
+// A server that takes a grab and never answers or closes (a crashed host
+// without a reset, a hung server) must not keep the worker from the other
+// servers: after GrabTimeout its connection is closed, the ErrorHandler gets
+// a WorkerDisconnectError, and the job on B is taken.
+func TestSilentGrabDoesNotBlockOtherServer(t *testing.T) {
+	sp := newSpans()
+	a, b := newFakeServer(t, sp), newFakeServer(t, sp)
+	var mu sync.Mutex
+	var errs []error
+	errCh := make(chan error, 16)
+	go func() {
+		for e := range errCh {
+			mu.Lock()
+			errs = append(errs, e)
+			mu.Unlock()
+		}
+	}()
+	startWorkerWith(t, func(w *Worker) { w.GrabTimeout = 200 * time.Millisecond },
+		func(Job) ([]byte, error) { return []byte("ok"), nil }, errCh, a, b)
+	eventually(t, "asleep on both", func() bool { return sleepingConns(a) == 1 && sleepingConns(b) == 1 })
+
+	a.silent.Store(true)
+	a.add(fakeJob{handle: "H:a1", fn: "fn"}) // NOOP, then a grab on A that is never answered
+	time.Sleep(50 * time.Millisecond)
+	b.add(fakeJob{handle: "H:b1", fn: "fn"})
+	start := time.Now()
+	if r := b.result(t); r.handle != "H:b1" {
+		t.Fatalf("result at B = %+v", r)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("job on B took %s, want about the grab timeout (200 ms)", d)
+	}
+	eventually(t, "WorkerDisconnectError for A", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, e := range errs {
+			var dc *WorkerDisconnectError
+			if errors.As(e, &dc) {
+				_, addr := dc.Server()
+				return addr == a.addr
+			}
+		}
+		return false
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	found := false
+	for _, e := range errs {
+		found = found || strings.Contains(e.Error(), "not answered within 200ms")
+	}
+	if !found {
+		t.Errorf("errors = %v, want the grab timeout reported", errs)
+	}
+}
+
+// An unlimited worker has no grab deadline: it grabs every server at once,
+// as before.
+func TestUnlimitedWorkerHasNoGrabDeadline(t *testing.T) {
+	w := New(Unlimited)
+	w.GrabTimeout = time.Millisecond
+	a, _ := newAgent("tcp", "127.0.0.1:1", w)
+	server, client := net.Pipe()
+	defer server.Close()
+	go io.Copy(io.Discard, server)
+	a.conn, a.rw = client, bufio.NewReadWriter(bufio.NewReader(client), bufio.NewWriter(client))
+	a.epoch.Store(1)
+	w.handleInPack(&inPack{dataType: dtNoop, a: a, epoch: 1})
+	if w.grabDeadline != nil || w.grabbing != nil {
+		t.Error("unlimited worker armed a grab deadline")
+	}
+}
+
+// An ERROR in reply to the outstanding grab clears it: the worker sleeps on
+// that server and keeps grabbing, so the job still runs.
+func TestErrorAnswerClearsGrab(t *testing.T) {
+	sp := newSpans()
+	a := newFakeServer(t, sp)
+	errCh := make(chan error, 16)
+	startWorker(t, func(Job) ([]byte, error) { return []byte("ok"), nil }, errCh, a)
+	eventually(t, "asleep", func() bool { return sleepingConns(a) == 1 })
+
+	a.errOnce.Store(true)
+	a.add(fakeJob{handle: "H:1", fn: "fn"})
+	if r := a.result(t); r.handle != "H:1" {
+		t.Errorf("result = %+v", r)
+	}
+	select {
+	case e := <-errCh:
+		if !strings.Contains(e.Error(), "ERR_TEST") {
+			t.Errorf("error = %v", e)
+		}
+	default:
+		t.Error("the ERROR answer was not reported")
+	}
+}
+
+// Connect and Reconnect dial with the worker's DialTimeout (default
+// DefaultDialTimeout).
+func TestDialUsesTimeout(t *testing.T) {
+	var got []time.Duration
+	orig := dialTimeout
+	dialTimeout = func(network, address string, timeout time.Duration) (net.Conn, error) {
+		got = append(got, timeout)
+		return nil, errors.New("no dial in this test")
+	}
+	defer func() { dialTimeout = orig }()
+
+	w := New(OneByOne)
+	a, _ := newAgent("tcp", "127.0.0.1:1", w)
+	a.Connect()
+	w.DialTimeout = 2 * time.Second
+	a.reconnect()
+	if len(got) != 2 || got[0] != DefaultDialTimeout || got[1] != 2*time.Second {
+		t.Errorf("dial timeouts = %v, want [%s 2s]", got, DefaultDialTimeout)
+	}
+}
+
+// The read loop of a connection reads only that connection: after the agent
+// moved on to a new one (a second reconnect for the same disconnect), data
+// on the new connection is never read by the old loop with the old epoch.
+func TestReadLoopIsBoundToItsConnection(t *testing.T) {
+	w := New(OneByOne)
+	a, _ := newAgent("tcp", "127.0.0.1:1", w)
+	oldServer, oldClient := net.Pipe()
+	newServer, newClient := net.Pipe()
+	defer oldServer.Close()
+	defer newServer.Close()
+	defer newClient.Close()
+	oldRW := bufio.NewReadWriter(bufio.NewReader(oldClient), bufio.NewWriter(oldClient))
+	a.conn, a.rw = oldClient, oldRW
+	a.epoch.Store(1)
+	done := make(chan struct{})
+	go func() { defer close(done); a.work(1, oldRW) }()
+
+	// The agent moves to a new connection; the old loop keeps reading its own.
+	a.Lock()
+	a.conn = newClient
+	a.rw = bufio.NewReadWriter(bufio.NewReader(newClient), bufio.NewWriter(newClient))
+	a.epoch.Store(2)
+	a.Unlock()
+	written := make(chan error, 1)
+	go func() {
+		_, err := newServer.Write(resPacket(dtNoop, nil))
+		written <- err
+	}()
+	select {
+	case p := <-w.in:
+		t.Fatalf("old read loop delivered %+v from the new connection", p)
+	case <-time.After(100 * time.Millisecond):
+	}
+	oldClient.Close()
+	<-done
+	select {
+	case err := <-written:
+		t.Fatalf("someone read the new connection (write returned %v)", err)
+	default:
 	}
 }
