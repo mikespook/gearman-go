@@ -13,6 +13,7 @@ type inPack struct {
 	data                 []byte
 	handle, uniqueId, fn string
 	a                    *agent
+	epoch                uint64 // the agent's connection this packet arrived on
 }
 
 // Create a new job

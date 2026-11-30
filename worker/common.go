@@ -17,6 +17,7 @@ const (
 	resStr = "\x00RES"
 
 	// package data type
+	dtLost           = 0 // internal, not on the wire: the connection of the packet's epoch is lost
 	dtCanDo          = 1
 	dtCantDo         = 2
 	dtResetAbilities = 3

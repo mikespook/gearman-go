@@ -21,6 +21,7 @@ type Worker struct {
 	agents  []*agent
 	funcs   jobFuncs
 	in      chan *inPack
+	quit    chan struct{} // closed by Close: ends Work and stops the agents delivering
 	running bool
 	ready   bool
 
@@ -28,6 +29,13 @@ type Worker struct {
 	ErrorHandler ErrorHandler
 	JobHandler   JobHandler
 	limit        chan bool
+
+	// A limited worker has at most one job request (GRAB_JOB) outstanding
+	// across all servers, and only sends one while it has a free slot; see
+	// grabNext. Only the Work loop touches these.
+	wake      []*agent // servers owed a grab: woken by a NOOP, or done with a job
+	grabbing  *agent   // the server with the outstanding grab, nil if none
+	grabEpoch uint64   // the connection of agent grabbing the grab went out on
 }
 
 // New returns a worker.
@@ -42,6 +50,7 @@ func New(limit int) (worker *Worker) {
 		agents: make([]*agent, 0, limit),
 		funcs:  make(jobFuncs),
 		in:     make(chan *inPack, queueSize),
+		quit:   make(chan struct{}),
 	}
 	if limit != Unlimited {
 		worker.limit = make(chan bool, limit-1)
@@ -138,23 +147,76 @@ func (worker *Worker) removeFunc(funcname string) {
 	worker.broadcast(outpack)
 }
 
+// deliver hands an incoming packet to the Work loop; false once the worker
+// is closed.
+func (worker *Worker) deliver(inpack *inPack) bool {
+	select {
+	case worker.in <- inpack:
+		return true
+	case <-worker.quit:
+		return false
+	}
+}
+
 // inner package handling
+//
+// An unlimited worker grabs on every server as soon as it is woken. A
+// limited worker (OneByOne or more) must not: a job assigned by a second
+// server while all slots are busy would wait in the queue of this worker,
+// although the server counts it as running and no idle worker can take it.
+// So it remembers which servers woke it and grabs them one at a time
+// (grabNext), the way libgearman does.
 func (worker *Worker) handleInPack(inpack *inPack) {
+	limited := worker.limit != nil
 	switch inpack.dataType {
+	case dtLost:
+		if limited {
+			worker.grabNext() // drops a grab on that connection, grabs the next server
+		}
 	case dtNoJob:
-		inpack.a.PreSleep()
+		if !limited {
+			inpack.a.PreSleep()
+			return
+		}
+		worker.grabAnswered(inpack)
+		if inpack.a.alive(inpack.epoch) {
+			inpack.a.PreSleep()
+		}
+		worker.grabNext()
 	case dtNoop:
-		inpack.a.Grab()
+		if !limited {
+			inpack.a.Grab()
+			return
+		}
+		if inpack.a.alive(inpack.epoch) {
+			worker.wakeUp(inpack.a)
+		}
+		worker.grabNext()
 	case dtJobAssign, dtJobAssignUniq:
+		if limited {
+			worker.grabAnswered(inpack)
+		}
+		if !inpack.a.alive(inpack.epoch) {
+			// The connection the job came on is lost: the server has
+			// already given it to another worker.
+			worker.err(fmt.Errorf("job %s skipped: its connection to %s was lost", inpack.handle, inpack.a.addr))
+			if limited {
+				worker.grabNext()
+			}
+			return
+		}
 		go func() {
 			if err := worker.exec(inpack); err != nil {
 				worker.err(err)
 			}
 		}()
-		if worker.limit != nil {
-			worker.limit <- true
+		if !limited {
+			inpack.a.Grab()
+			return
 		}
-		inpack.a.Grab()
+		worker.limit <- true
+		worker.wakeUp(inpack.a)
+		worker.grabNext()
 	case dtError:
 		worker.err(inpack.Err())
 		fallthrough
@@ -162,6 +224,47 @@ func (worker *Worker) handleInPack(inpack *inPack) {
 		fallthrough
 	default:
 		worker.customeHandler(inpack)
+	}
+}
+
+// wakeUp queues a for a grab, once.
+func (worker *Worker) wakeUp(a *agent) {
+	for _, w := range worker.wake {
+		if w == a {
+			return
+		}
+	}
+	worker.wake = append(worker.wake, a)
+}
+
+// grabAnswered clears the outstanding grab if inpack answers it.
+func (worker *Worker) grabAnswered(inpack *inPack) {
+	if worker.grabbing == inpack.a && worker.grabEpoch == inpack.epoch {
+		worker.grabbing = nil
+	}
+}
+
+// grabNext sends the next grab of a limited worker: only if none is
+// outstanding, to the first woken server whose connection is up. A grab on
+// a connection that was lost since is forgotten: its answer never comes.
+// The caller guarantees a free slot (the Work loop only gets here after
+// worker.limit took the running job).
+func (worker *Worker) grabNext() {
+	if worker.grabbing != nil {
+		if worker.grabbing.alive(worker.grabEpoch) {
+			return
+		}
+		worker.grabbing = nil
+	}
+	for len(worker.wake) > 0 {
+		a := worker.wake[0]
+		worker.wake = worker.wake[1:]
+		// A server that is down is woken again after its reconnect
+		// (PRE_SLEEP, then a NOOP if it has work).
+		if epoch, ok := a.grabNow(); ok {
+			worker.grabbing, worker.grabEpoch = a, epoch
+			return
+		}
 	}
 }
 
@@ -174,8 +277,13 @@ func (worker *Worker) Ready() (err error) {
 	if len(worker.funcs) == 0 {
 		return ErrNoneFuncs
 	}
-	for _, a := range worker.agents {
+	for i, a := range worker.agents {
 		if err = a.Connect(); err != nil {
+			// Do not leave the servers connected so far behind: Close is
+			// a no-op before Work.
+			for _, c := range worker.agents[:i] {
+				c.disconnect()
+			}
 			return
 		}
 	}
@@ -201,12 +309,21 @@ func (worker *Worker) Work() {
 	worker.running = true
 	worker.Unlock()
 
-	for _, a := range worker.agents {
-		a.Grab()
+	if worker.limit != nil {
+		worker.wake = append([]*agent(nil), worker.agents...)
+		worker.grabNext()
+	} else {
+		for _, a := range worker.agents {
+			a.Grab()
+		}
 	}
-	var inpack *inPack
-	for inpack = range worker.in {
-		worker.handleInPack(inpack)
+	for {
+		select {
+		case inpack := <-worker.in:
+			worker.handleInPack(inpack)
+		case <-worker.quit:
+			return
+		}
 	}
 }
 
@@ -228,7 +345,7 @@ func (worker *Worker) Close() {
 			a.Close()
 		}
 		worker.running = false
-		close(worker.in)
+		close(worker.quit)
 	}
 }
 
@@ -297,18 +414,24 @@ func (worker *Worker) exec(inpack *inPack) (err error) {
 		}
 		outpack.handle = inpack.handle
 		outpack.data = r.data
-		inpack.a.Write(outpack)
+		// Only on the connection the job came on: after a reconnect the
+		// server has already given the job to another worker.
+		if sent, werr := inpack.a.writeIfAlive(inpack.epoch, outpack); !sent && werr == nil {
+			worker.err(fmt.Errorf("result of job %s dropped: its connection to %s was lost", inpack.handle, inpack.a.addr))
+		}
 	}
 	return
 }
-func (worker *Worker) reRegisterFuncsForAgent(a *agent) {
+
+// funcOutpacks returns the CAN_DO packets of all functions, for a reconnect.
+func (worker *Worker) funcOutpacks() []*outPack {
 	worker.Lock()
 	defer worker.Unlock()
+	outpacks := make([]*outPack, 0, len(worker.funcs))
 	for funcname, f := range worker.funcs {
-		outpack := prepFuncOutpack(funcname, f.timeout)
-		a.write(outpack)
+		outpacks = append(outpacks, prepFuncOutpack(funcname, f.timeout))
 	}
-
+	return outpacks
 }
 
 // inner result

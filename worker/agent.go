@@ -4,9 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
-	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 )
 
 // The agent of job server.
@@ -17,6 +17,20 @@ type agent struct {
 	worker    *Worker
 	in        chan []byte
 	net, addr string
+
+	// epoch numbers the connections of this agent: Connect and every
+	// successful reconnect increment it. Every packet carries the epoch of
+	// the connection it arrived on, so a packet from a lost connection can
+	// be recognised (see alive).
+	epoch atomic.Uint64
+	// down is set when the connection of the current epoch is lost or
+	// closed, and cleared by a (re)connect.
+	down atomic.Bool
+	// closed is set by Close: a reconnect after that is refused. Guarded by
+	// the agent's Mutex.
+	closed bool
+	// dial opens a connection; net.Dial, replaceable in tests.
+	dial func(network, address string) (net.Conn, error)
 }
 
 // Create the agent of job server.
@@ -30,20 +44,34 @@ func newAgent(net, addr string, worker *Worker) (a *agent, err error) {
 	return
 }
 
+func (a *agent) dialer() func(network, address string) (net.Conn, error) {
+	if a.dial != nil {
+		return a.dial
+	}
+	return net.Dial
+}
+
 func (a *agent) Connect() (err error) {
 	a.Lock()
 	defer a.Unlock()
-	a.conn, err = net.Dial(a.net, a.addr)
+	a.conn, err = a.dialer()(a.net, a.addr)
 	if err != nil {
 		return
 	}
 	a.rw = bufio.NewReadWriter(bufio.NewReader(a.conn),
 		bufio.NewWriter(a.conn))
-	go a.work()
+	a.down.Store(false)
+	go a.work(a.epoch.Add(1))
 	return
 }
 
-func (a *agent) work() {
+// alive reports whether epoch is the agent's current connection and that
+// connection is not lost.
+func (a *agent) alive(epoch uint64) bool {
+	return !a.down.Load() && a.epoch.Load() == epoch
+}
+
+func (a *agent) work(epoch uint64) {
 	defer func() {
 		if err := recover(); err != nil {
 			a.worker.err(err.(error))
@@ -56,32 +84,13 @@ func (a *agent) work() {
 	var data, leftdata []byte
 	for {
 		if data, err = a.read(); err != nil {
-			if opErr, ok := err.(*net.OpError); ok {
-				if opErr.Temporary() {
-					continue
-				} else {
-					a.disconnect_error(err)
-					// else - we're probably dc'ing due to a Close()
-
-					break
-				}
-
-			} else if err == io.EOF {
-				a.disconnect_error(err)
-				break
+			if opErr, ok := err.(*net.OpError); ok && opErr.Temporary() {
+				continue
 			}
-			a.worker.err(err)
-			// If it is unexpected error and the connection wasn't
-			// closed by Gearmand, the agent should close the conection
-			// and reconnect to job server.
-			a.Close()
-			a.conn, err = net.Dial(a.net, a.addr)
-			if err != nil {
-				a.worker.err(err)
-				break
-			}
-			a.rw = bufio.NewReadWriter(bufio.NewReader(a.conn),
-				bufio.NewWriter(a.conn))
+			// The connection is gone (EOF, reset, or closed by Close).
+			// Recovery is up to the ErrorHandler (WorkerDisconnectError).
+			a.disconnect_error(epoch, err)
+			break
 		}
 		if len(leftdata) > 0 { // some data left for processing
 			data = append(leftdata, data...)
@@ -98,7 +107,10 @@ func (a *agent) work() {
 			} else {
 				leftdata = nil
 				inpack.a = a
-				a.worker.in <- inpack
+				inpack.epoch = epoch
+				if !a.worker.deliver(inpack) {
+					return
+				}
 				if len(data) == l {
 					break
 				}
@@ -110,22 +122,47 @@ func (a *agent) work() {
 	}
 }
 
-func (a *agent) disconnect_error(err error) {
+// disconnect_error marks the connection of epoch as lost and reports a
+// WorkerDisconnectError, unless the agent was closed or has reconnected
+// since. The ErrorHandler runs without the agent's lock, so it may call
+// Reconnect directly.
+func (a *agent) disconnect_error(epoch uint64, err error) {
 	a.Lock()
-	defer a.Unlock()
+	report := a.conn != nil && a.epoch.Load() == epoch
+	if report {
+		a.down.Store(true)
+	}
+	a.Unlock()
 
-	if a.conn != nil {
-		err = &WorkerDisconnectError{
+	if report {
+		a.worker.err(&WorkerDisconnectError{
 			err:   err,
 			agent: a,
-		}
-		a.worker.err(err)
+		})
+		// Tell the Work loop: a grab outstanding on this connection will
+		// never be answered.
+		a.worker.deliver(&inPack{dataType: dtLost, a: a, epoch: epoch})
 	}
 }
 
+// Close closes the connection for good: a later reconnect is refused.
 func (a *agent) Close() {
 	a.Lock()
 	defer a.Unlock()
+	a.closed = true
+	a.disconnectLocked()
+}
+
+// disconnect closes the connection but allows a later Connect (Ready
+// cleans up with it after a failed connect).
+func (a *agent) disconnect() {
+	a.Lock()
+	defer a.Unlock()
+	a.disconnectLocked()
+}
+
+func (a *agent) disconnectLocked() {
+	a.down.Store(true)
 	if a.conn != nil {
 		a.conn.Close()
 		a.conn = nil
@@ -138,35 +175,78 @@ func (a *agent) Grab() {
 	a.grab()
 }
 
-func (a *agent) grab() {
+func (a *agent) grab() error {
 	outpack := getOutPack()
 	outpack.dataType = dtGrabJobUniq
-	a.write(outpack)
+	return a.write(outpack)
+}
+
+// grabNow sends GRAB_JOB_UNIQ on the current connection and returns that
+// connection's epoch; false if the connection is lost or the write fails.
+func (a *agent) grabNow() (uint64, bool) {
+	a.Lock()
+	defer a.Unlock()
+	if a.conn == nil || a.down.Load() {
+		return 0, false
+	}
+	if err := a.grab(); err != nil {
+		return 0, false
+	}
+	return a.epoch.Load(), true
 }
 
 func (a *agent) PreSleep() {
 	a.Lock()
 	defer a.Unlock()
-	outpack := getOutPack()
-	outpack.dataType = dtPreSleep
-	a.write(outpack)
+	a.preSleep()
 }
 
+func (a *agent) preSleep() error {
+	outpack := getOutPack()
+	outpack.dataType = dtPreSleep
+	return a.write(outpack)
+}
+
+// reconnect dials the server again and registers the functions. The dial
+// runs without the agent's lock: a dial that hangs (a server that vanished
+// without a reset) blocks neither Close nor the Work loop. After Close the
+// new connection is closed again and ErrClosed returned.
+//
+// A limited worker (OneByOne or more) then sends PRE_SLEEP instead of a
+// grab: the server wakes it with a NOOP when there is work, and the Work
+// loop decides when to grab (see Worker.grabNext).
 func (a *agent) reconnect() error {
-	a.Lock()
-	defer a.Unlock()
-	conn, err := net.Dial(a.net, a.addr)
+	conn, err := a.dialer()(a.net, a.addr)
 	if err != nil {
 		return err
+	}
+	funcs := a.worker.funcOutpacks()
+
+	a.Lock()
+	defer a.Unlock()
+	if a.closed {
+		conn.Close()
+		return ErrClosed
+	}
+	if a.conn != nil {
+		a.conn.Close() // the lost connection
 	}
 	a.conn = conn
 	a.rw = bufio.NewReadWriter(bufio.NewReader(a.conn),
 		bufio.NewWriter(a.conn))
+	epoch := a.epoch.Add(1)
+	a.down.Store(false)
 
-	a.worker.reRegisterFuncsForAgent(a)
-	a.grab()
+	for _, outpack := range funcs {
+		a.write(outpack)
+	}
+	if a.worker.limit != nil {
+		a.preSleep()
+	} else {
+		a.grab()
+	}
 
-	go a.work()
+	go a.work(epoch)
 	return nil
 }
 
@@ -216,4 +296,15 @@ func (a *agent) Write(outpack *outPack) (err error) {
 	a.Lock()
 	defer a.Unlock()
 	return a.write(outpack)
+}
+
+// writeIfAlive writes outpack only on the connection of epoch; false if
+// that connection is lost (the server already requeued the job).
+func (a *agent) writeIfAlive(epoch uint64, outpack *outPack) (bool, error) {
+	a.Lock()
+	defer a.Unlock()
+	if a.conn == nil || !a.alive(epoch) {
+		return false, nil
+	}
+	return true, a.write(outpack)
 }
