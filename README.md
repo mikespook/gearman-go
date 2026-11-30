@@ -153,6 +153,8 @@ w.ErrorHandler = func(e error) {
 		go dc.Reconnect()
 	}
 }
+w.GrabTimeout = 15 * time.Second // the default; see below
+w.DialTimeout = 2 * time.Second  // default 10 s
 w.AddServer(worker.Network, "10.0.0.5:4730")
 w.AddServer(worker.Network, "10.0.0.6:4730")
 w.AddFunc("ToUpper", ToUpper, worker.Unlimited)
@@ -163,30 +165,61 @@ if err := w.Ready(); err != nil {
 go w.Work()
 ```
 
+### One job request at a time
+
 A worker with a job limit (`worker.OneByOne`, or `worker.New(n)`) keeps at
 most one `GRAB_JOB` outstanding across all its servers, and only while it has
-a free slot; for `OneByOne` that means while no job runs. A server that wakes
-the worker with a `NOOP` during a job gets its turn afterwards. The servers
-are grabbed in turn, moving to the next one after a `NO_JOB`, the way
-libgearman does it. So a job on a second server is never assigned to a busy
-worker and held behind the running job: it stays at its server, where an idle
-worker can take it.
+a free slot; for `OneByOne` that means while no job runs. So a job on a
+second server is never assigned to a busy worker and held behind the running
+job: it stays at its server, where an idle worker can take it.
 
-Every packet carries the connection it arrived on. When a connection is lost:
+The worker keeps a queue of servers that are owed a grab: a server that woke
+it with a `NOOP`, and the server that just gave it a job. It grabs them one at
+a time and moves to the next one after a `NO_JOB`, the way libgearman does.
+The order is not strictly alternating. When a job ends, the server that gave
+it is queued at once and grabbed first, while a `NOOP` that another server
+sent during the job is only queued when the worker reads it, after that
+grab. That other server can therefore wait one extra job, from the first
+server; after that the servers take turns. No server is starved.
 
-- a job assigned on it that has not started yet is not run. The job server
-  requeued it when the connection dropped, so it runs once, on another worker.
-  The worker reports `job <handle> skipped` to the `ErrorHandler`;
-- the result of a job that was running when its connection dropped is not
-  sent on the new connection, because the job server would answer it with
-  `JOB_NOT_FOUND`. The worker reports `result of job <handle> dropped`. The
-  job server has requeued that job too, so it does run again elsewhere;
+A job server answers a grab within milliseconds. If the outstanding grab gets
+no answer within `GrabTimeout` (default `DefaultGrabTimeout`, 15 s), the server
+is taken to be dead or hung: a crashed host without a reset keeps its TCP
+connection "open" for about 15 minutes, and a hung server forever. The worker
+then closes that server's connection, reports `grab on <server> not answered
+within <timeout>` and a `WorkerDisconnectError` to the `ErrorHandler`, and
+grabs the next server. Without this deadline one silent server would keep the
+worker from all the others. An `ERROR` in reply to the grab also ends it: the
+worker goes to sleep on that server (`PRE_SLEEP`) and grabs the next one.
+
+### Lost connections
+
+Every packet carries the connection it arrived on, and each connection has
+its own read loop (calling `Reconnect` twice for one loss cannot leave two
+readers on one connection). When a connection is lost, closed by the server,
+by the network or by the grab deadline:
+
+- a job assigned on it that has not started yet is not run. The worker
+  reports `job <handle> skipped` to the `ErrorHandler`. The job server
+  requeued it when the connection dropped, so it runs once, on whichever
+  worker grabs it next (this one too, after its reconnect);
+- a job that was already running when its connection dropped still finishes,
+  but its result is not sent on the new connection (the job server would
+  answer `JOB_NOT_FOUND`). The worker reports `result of job <handle>
+  dropped`. The job server requeued that job too, so it **runs again**, on
+  any worker, possibly this one after its reconnect;
+- with `gearmand --job-retries=N`, each such requeue counts as a retry: at the
+  limit gearmand fails the job (the client gets `WORK_FAIL`) instead of
+  running it again;
 - a `GRAB_JOB` that was outstanding on it no longer blocks the other servers.
+  A loss the worker never notices (no reset, no answer) is what the grab
+  deadline is for.
 
 `(*WorkerDisconnectError).Reconnect` dials without holding a lock. A dial that
-hangs, for example to a server that vanished without a reset, blocks neither
-the other servers nor `Close`. After `Close`, `Reconnect` closes the new
-connection again and returns the new exported error `worker.ErrClosed`.
+hangs blocks neither the other servers nor `Close`, and it ends after
+`DialTimeout` (default `DefaultDialTimeout`, 10 s; `Ready` uses the same
+timeout). After `Close`, `Reconnect` closes the new connection again and
+returns `worker.ErrClosed`.
 
 `Ready()` connects the servers in order. When one fails, it now closes the
 connections it already opened before returning the error. Before, those
@@ -194,19 +227,26 @@ stayed open, because `Close` does nothing until `Work` runs.
 
 ### Upgrading
 
-No signatures change; `worker.ErrClosed` is the only new exported name.
+No signatures change. New exported names: `worker.ErrClosed`, the fields
+`Worker.GrabTimeout` and `Worker.DialTimeout`, and the constants
+`DefaultGrabTimeout` and `DefaultDialTimeout`.
 
 | | before | now |
 |---|---|---|
 | limited worker, several servers | grabs on every server that wakes it, also during a job | at most one outstanding grab, only while a slot is free |
+| limited worker, grab without an answer | waits for it as long as the connection stays open | after `GrabTimeout` the connection is closed and the next server grabbed |
+| limited worker, `ERROR` in reply to a grab | the worker stops grabbing | `PRE_SLEEP` on that server, next server grabbed |
 | limited worker, after `Reconnect` | sends `GRAB_JOB` | sends `PRE_SLEEP`; the server wakes it with a `NOOP` when it has work |
 | job or result of a lost connection | run and sent anyway | dropped, reported to the `ErrorHandler` |
+| read error that is neither a `net.OpError` nor `io.EOF` | the agent redialled on its own, without registering its functions again | a `WorkerDisconnectError` like any lost connection; the `ErrorHandler` reconnects |
+| connect in `Ready` and `Reconnect` | no timeout (the OS connect timeout, about 2 minutes) | `DialTimeout` |
 | `Reconnect` after `Close` | reconnected | `worker.ErrClosed` |
 | `Ready()` failing on a later server | earlier connections left open | earlier connections closed |
 
 An `Unlimited` worker keeps its grab behaviour: it grabs on every server as
-soon as that server wakes it, and right after a reconnect. The other rows
-(lost connections, `Reconnect`, `Ready()`) apply to every worker.
+soon as that server wakes it, and right after a reconnect, without a grab
+deadline. The other rows (lost connections, the read error, the dial timeout,
+`Reconnect`, `Ready()`) apply to every worker.
 
 Branches
 ========
