@@ -137,6 +137,77 @@ the job function returns a non-empty `data` *and* an error. `return nil, err`
 still produces a `WORK_FAIL`, and the text of `err` never goes over the wire —
 put anything the client needs to see in `data`.
 
+## Workers on several job servers
+
+A worker can register with more than one job server: call `AddServer` once
+per server. A job submitted to any of them can then reach the worker.
+
+```go
+w := worker.New(worker.OneByOne)
+w.ErrorHandler = func(e error) {
+	log.Println(e)
+	var dc *worker.WorkerDisconnectError
+	if errors.As(e, &dc) {
+		// Retry with a backoff of your own; Reconnect returns
+		// worker.ErrClosed once the worker is closed.
+		go dc.Reconnect()
+	}
+}
+w.AddServer(worker.Network, "10.0.0.5:4730")
+w.AddServer(worker.Network, "10.0.0.6:4730")
+w.AddFunc("ToUpper", ToUpper, worker.Unlimited)
+
+if err := w.Ready(); err != nil {
+	log.Fatal(err)
+}
+go w.Work()
+```
+
+A worker with a job limit (`worker.OneByOne`, or `worker.New(n)`) keeps at
+most one `GRAB_JOB` outstanding across all its servers, and only while it has
+a free slot; for `OneByOne` that means while no job runs. A server that wakes
+the worker with a `NOOP` during a job gets its turn afterwards. The servers
+are grabbed in turn, moving to the next one after a `NO_JOB`, the way
+libgearman does it. So a job on a second server is never assigned to a busy
+worker and held behind the running job: it stays at its server, where an idle
+worker can take it.
+
+Every packet carries the connection it arrived on. When a connection is lost:
+
+- a job assigned on it that has not started yet is not run. The job server
+  requeued it when the connection dropped, so it runs once, on another worker.
+  The worker reports `job <handle> skipped` to the `ErrorHandler`;
+- the result of a job that was running when its connection dropped is not
+  sent on the new connection, because the job server would answer it with
+  `JOB_NOT_FOUND`. The worker reports `result of job <handle> dropped`. The
+  job server has requeued that job too, so it does run again elsewhere;
+- a `GRAB_JOB` that was outstanding on it no longer blocks the other servers.
+
+`(*WorkerDisconnectError).Reconnect` dials without holding a lock. A dial that
+hangs, for example to a server that vanished without a reset, blocks neither
+the other servers nor `Close`. After `Close`, `Reconnect` closes the new
+connection again and returns the new exported error `worker.ErrClosed`.
+
+`Ready()` connects the servers in order. When one fails, it now closes the
+connections it already opened before returning the error. Before, those
+stayed open, because `Close` does nothing until `Work` runs.
+
+### Upgrading
+
+No signatures change; `worker.ErrClosed` is the only new exported name.
+
+| | before | now |
+|---|---|---|
+| limited worker, several servers | grabs on every server that wakes it, also during a job | at most one outstanding grab, only while a slot is free |
+| limited worker, after `Reconnect` | sends `GRAB_JOB` | sends `PRE_SLEEP`; the server wakes it with a `NOOP` when it has work |
+| job or result of a lost connection | run and sent anyway | dropped, reported to the `ErrorHandler` |
+| `Reconnect` after `Close` | reconnected | `worker.ErrClosed` |
+| `Ready()` failing on a later server | earlier connections left open | earlier connections closed |
+
+An `Unlimited` worker keeps its grab behaviour: it grabs on every server as
+soon as that server wakes it, and right after a reconnect. The other rows
+(lost connections, `Reconnect`, `Ready()`) apply to every worker.
+
 Branches
 ========
 
