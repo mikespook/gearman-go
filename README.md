@@ -209,7 +209,7 @@ by the network or by the grab deadline:
   worker grabs it next (this one too, after its reconnect);
 - a job that was already running when its connection dropped still finishes,
   but its result is not sent on the new connection (the job server would
-  answer with an `ERROR` packet, code `job_not_found`), and neither is
+  answer with an `ERROR` packet, code `JOB_NOT_FOUND`), and neither is
   anything it sends with `SendData`, `SendWarning` or `UpdateStatus`. The
   worker reports `result of job <handle> dropped`. The job server requeued
   that job too, so it **runs again**, on any worker, possibly this one after
