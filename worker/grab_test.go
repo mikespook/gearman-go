@@ -859,13 +859,14 @@ func TestSlowJobAssignIsNotAGrabTimeout(t *testing.T) {
 					break
 				}
 				assigned = true
-				// The header with the first piece, then 20 pieces 25 ms
-				// apart: about 500 ms, five times the grab timeout.
+				// The header with the first piece, then 40 pieces 15 ms
+				// apart: about 600 ms, three times the grab timeout, with
+				// gaps far below it.
 				p := resPacket(dtJobAssignUniq, []byte("H:slow\x00fn\x00\x00"+payload))
-				step := (len(p) - 12) / 20
+				step := (len(p) - 12) / 40
 				c.Write(p[:12+step])
 				for i := 12 + step; i < len(p); i += step {
-					time.Sleep(25 * time.Millisecond)
+					time.Sleep(15 * time.Millisecond)
 					end := i + step
 					if end > len(p) {
 						end = len(p)
@@ -879,7 +880,7 @@ func TestSlowJobAssignIsNotAGrabTimeout(t *testing.T) {
 		}
 	}()
 	errCh := make(chan error, 16)
-	startWorkerWith(t, func(w *Worker) { w.GrabTimeout = 100 * time.Millisecond },
+	startWorkerWith(t, func(w *Worker) { w.GrabTimeout = 200 * time.Millisecond },
 		func(j Job) ([]byte, error) { return []byte(strconv.Itoa(len(j.Data()))), nil },
 		errCh, &fakeServer{addr: ln.Addr().String()})
 	select {

@@ -193,6 +193,8 @@ worker from all the others. The deadline only catches a server that stays
 silent: while bytes keep arriving on that connection, as with a large job on a
 slow link, it starts again. An `ERROR` in reply to the grab also ends it: the
 worker goes to sleep on that server (`PRE_SLEEP`) and grabs the next one.
+A lost connection ends the grab at once, before the `ErrorHandler` runs, so a
+handler that reconnects synchronously does not delay the next grab.
 
 ### Lost connections
 
@@ -207,7 +209,8 @@ by the network or by the grab deadline:
   worker grabs it next (this one too, after its reconnect);
 - a job that was already running when its connection dropped still finishes,
   but its result is not sent on the new connection (the job server would
-  answer `JOB_NOT_FOUND`). The worker reports `result of job <handle>
+  answer `JOB_NOT_FOUND`), and neither is anything it sends with `SendData`,
+  `SendWarning` or `UpdateStatus`. The worker reports `result of job <handle>
   dropped`. The job server requeued that job too, so it **runs again**, on
   any worker, possibly this one after its reconnect;
 - with `gearmand --job-retries=N`, each such requeue counts as a retry: at the
