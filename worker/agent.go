@@ -164,13 +164,14 @@ func (a *agent) disconnect_error(epoch uint64, err error) {
 	a.Unlock()
 
 	if report {
+		// Tell the Work loop first: a grab outstanding on this connection
+		// will never be answered, also not while the ErrorHandler is busy
+		// reconnecting.
+		a.worker.deliver(&inPack{dataType: dtLost, a: a, epoch: epoch})
 		a.worker.err(&WorkerDisconnectError{
 			err:   err,
 			agent: a,
 		})
-		// Tell the Work loop: a grab outstanding on this connection will
-		// never be answered.
-		a.worker.deliver(&inPack{dataType: dtLost, a: a, epoch: epoch})
 	}
 }
 

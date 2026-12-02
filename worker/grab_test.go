@@ -255,18 +255,19 @@ func startWorker(t *testing.T, f JobFunc, errs chan<- error, servers ...*fakeSer
 	return startWorkerWith(t, nil, f, errs, servers...)
 }
 
-// startWorkerWith is startWorker with opt applied before Ready.
+// startWorkerWith is startWorker with opt applied before Ready (it may
+// replace the ErrorHandler).
 func startWorkerWith(t *testing.T, opt func(*Worker), f JobFunc, errs chan<- error, servers ...*fakeServer) *Worker {
 	t.Helper()
 	w := New(OneByOne)
-	if opt != nil {
-		opt(w)
-	}
 	w.ErrorHandler = func(e error) {
 		select {
 		case errs <- e:
 		default:
 		}
+	}
+	if opt != nil {
+		opt(w)
 	}
 	for _, s := range servers {
 		if err := w.AddServer("tcp", s.addr); err != nil {
@@ -896,5 +897,37 @@ func TestSlowJobAssignIsNotAGrabTimeout(t *testing.T) {
 		default:
 			return
 		}
+	}
+}
+
+// An ErrorHandler that reconnects synchronously, with a backoff, does not
+// keep the Work loop waiting for a grab on the lost connection: the next
+// server is grabbed at once, not after GrabTimeout.
+func TestBlockingErrorHandlerDoesNotHoldTheGrab(t *testing.T) {
+	sp := newSpans()
+	a, b := newFakeServer(t, sp), newFakeServer(t, sp)
+	a.silent.Store(true) // A takes grabs but never answers them
+	release := make(chan struct{})
+	defer close(release)
+	startWorkerWith(t, func(w *Worker) {
+		w.ErrorHandler = func(e error) {
+			var dc *WorkerDisconnectError
+			if errors.As(e, &dc) {
+				<-release
+			}
+		}
+	}, func(Job) ([]byte, error) { return []byte("ok"), nil }, nil, a, b)
+	eventually(t, "grab outstanding on A", func() bool {
+		for _, p := range a.received() {
+			if p == dtGrabJobUniq {
+				return true
+			}
+		}
+		return false
+	})
+	b.add(fakeJob{handle: "H:b", fn: "fn"})
+	a.drop()
+	if r := b.result(t); r.handle != "H:b" {
+		t.Errorf("result at B = %+v", r)
 	}
 }
