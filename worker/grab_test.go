@@ -776,3 +776,49 @@ func TestReadLoopIsBoundToItsConnection(t *testing.T) {
 	default:
 	}
 }
+
+// SendData, SendWarning and UpdateStatus of a job whose connection was lost
+// send nothing on the new connection (the server would answer ERROR, which a
+// limited worker could take for the answer to its grab); on the job's own
+// connection they are sent.
+func TestJobUpdatesOfStaleJobAreNotSent(t *testing.T) {
+	w := New(OneByOne)
+	a, _ := newAgent("tcp", "127.0.0.1:1", w)
+	server, client := net.Pipe()
+	defer server.Close()
+	a.conn = client
+	a.rw = bufio.NewReadWriter(bufio.NewReader(client), bufio.NewWriter(client))
+	a.epoch.Store(1)
+	written := make(chan []byte, 4)
+	go func() {
+		for {
+			buf := make([]byte, 64)
+			n, err := server.Read(buf)
+			if err != nil {
+				return
+			}
+			written <- buf[:n]
+		}
+	}()
+
+	job := &inPack{dataType: dtJobAssignUniq, handle: "H:1", fn: "fn", a: a, epoch: 1}
+	job.UpdateStatus(1, 2)
+	select {
+	case p := <-written:
+		if typ := binary.BigEndian.Uint32(p[4:8]); typ != dtWorkStatus {
+			t.Errorf("packet type %d, want WORK_STATUS", typ)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("WORK_STATUS of a live job not sent")
+	}
+
+	a.epoch.Store(2) // reconnected while the job runs
+	job.SendData([]byte("d"))
+	job.SendWarning([]byte("w"))
+	job.UpdateStatus(2, 2)
+	select {
+	case p := <-written:
+		t.Errorf("%d bytes written for a stale job", len(p))
+	case <-time.After(100 * time.Millisecond):
+	}
+}
