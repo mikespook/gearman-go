@@ -13,6 +13,7 @@ type inPack struct {
 	data                 []byte
 	handle, uniqueId, fn string
 	a                    *agent
+	epoch                uint64 // the agent's connection this packet arrived on
 }
 
 // Create a new job
@@ -45,6 +46,11 @@ func (inpack *inPack) Err() error {
 
 // Send some datas to client.
 // Using this in a job's executing.
+//
+// SendData, SendWarning and UpdateStatus go only out on the connection the
+// job came on: after a reconnect the server no longer knows the handle and
+// would answer ERROR, which a limited worker could take for the answer to
+// its grab.
 func (inpack *inPack) SendData(data []byte) {
 	outpack := getOutPack()
 	outpack.dataType = dtWorkData
@@ -53,7 +59,7 @@ func (inpack *inPack) SendData(data []byte) {
 	outpack.data = getBuffer(l)
 	copy(outpack.data, []byte(inpack.handle))
 	copy(outpack.data[hl+1:], data)
-	inpack.a.write(outpack)
+	inpack.a.writeIfAlive(inpack.epoch, outpack)
 }
 
 func (inpack *inPack) SendWarning(data []byte) {
@@ -64,7 +70,7 @@ func (inpack *inPack) SendWarning(data []byte) {
 	outpack.data = getBuffer(l)
 	copy(outpack.data, []byte(inpack.handle))
 	copy(outpack.data[hl+1:], data)
-	inpack.a.write(outpack)
+	inpack.a.writeIfAlive(inpack.epoch, outpack)
 }
 
 // Update status.
@@ -81,7 +87,7 @@ func (inpack *inPack) UpdateStatus(numerator, denominator int) {
 	copy(outpack.data, []byte(inpack.handle))
 	copy(outpack.data[hl+1:], n)
 	copy(outpack.data[hl+nl+2:], d)
-	inpack.a.write(outpack)
+	inpack.a.writeIfAlive(inpack.epoch, outpack)
 }
 
 // Decode job from byte slice

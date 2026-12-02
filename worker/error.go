@@ -11,6 +11,9 @@ var (
 	ErrNoneFuncs  = errors.New("None functions")
 	ErrTimeOut    = errors.New("Executing time out")
 	ErrUnknown    = errors.New("Unknown error")
+	// ErrClosed is returned by WorkerDisconnectError.Reconnect after the
+	// worker was closed.
+	ErrClosed = errors.New("Worker closed")
 )
 
 // Extract the error message

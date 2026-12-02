@@ -14,6 +14,17 @@ const (
 	OneByOne
 )
 
+const (
+	// DefaultGrabTimeout is the answer deadline of the outstanding grab of
+	// a limited worker when Worker.GrabTimeout is zero. A job server
+	// answers a grab within milliseconds; one that sends nothing for this
+	// long is dead or hung, and its connection is closed.
+	DefaultGrabTimeout = 15 * time.Second
+	// DefaultDialTimeout bounds every connect (Ready and Reconnect) when
+	// Worker.DialTimeout is zero.
+	DefaultDialTimeout = 10 * time.Second
+)
+
 // Worker is the only structure needed by worker side developing.
 // It can connect to multi-server and grab jobs.
 type Worker struct {
@@ -21,6 +32,7 @@ type Worker struct {
 	agents  []*agent
 	funcs   jobFuncs
 	in      chan *inPack
+	quit    chan struct{} // closed by Close: ends Work and stops the agents delivering
 	running bool
 	ready   bool
 
@@ -28,6 +40,41 @@ type Worker struct {
 	ErrorHandler ErrorHandler
 	JobHandler   JobHandler
 	limit        chan bool
+
+	// GrabTimeout: how long a limited worker waits for the answer to its
+	// outstanding grab before it closes that server's connection (the
+	// ErrorHandler then gets a WorkerDisconnectError, and the next server
+	// is grabbed). While bytes keep arriving on that connection, as with a
+	// large job on a slow link, the deadline starts again. Zero means
+	// DefaultGrabTimeout. Set it before Work.
+	GrabTimeout time.Duration
+	// DialTimeout bounds every connect; zero means DefaultDialTimeout. Set
+	// it before Ready.
+	DialTimeout time.Duration
+
+	// A limited worker has at most one job request (GRAB_JOB) outstanding
+	// across all servers, and only sends one while it has a free slot; see
+	// grabNext. Only the Work loop touches these.
+	wake         []*agent // servers owed a grab: woken by a NOOP, or done with a job
+	grabbing     *agent   // the server with the outstanding grab, nil if none
+	grabEpoch    uint64   // the connection of agent grabbing the grab went out on
+	grabRx       uint64   // grabbing.rx when the deadline was (re)started
+	grabTimer    *time.Timer
+	grabDeadline <-chan time.Time // fires when the outstanding grab is overdue; nil without one
+}
+
+func (worker *Worker) grabTimeout() time.Duration {
+	if worker.GrabTimeout > 0 {
+		return worker.GrabTimeout
+	}
+	return DefaultGrabTimeout
+}
+
+func (worker *Worker) dialTimeout() time.Duration {
+	if worker.DialTimeout > 0 {
+		return worker.DialTimeout
+	}
+	return DefaultDialTimeout
 }
 
 // New returns a worker.
@@ -42,6 +89,7 @@ func New(limit int) (worker *Worker) {
 		agents: make([]*agent, 0, limit),
 		funcs:  make(jobFuncs),
 		in:     make(chan *inPack, queueSize),
+		quit:   make(chan struct{}),
 	}
 	if limit != Unlimited {
 		worker.limit = make(chan bool, limit-1)
@@ -138,30 +186,174 @@ func (worker *Worker) removeFunc(funcname string) {
 	worker.broadcast(outpack)
 }
 
+// deliver hands an incoming packet to the Work loop; false once the worker
+// is closed.
+func (worker *Worker) deliver(inpack *inPack) bool {
+	select {
+	case worker.in <- inpack:
+		return true
+	case <-worker.quit:
+		return false
+	}
+}
+
 // inner package handling
+//
+// An unlimited worker grabs on every server as soon as it is woken. A
+// limited worker (OneByOne or more) must not: a job assigned by a second
+// server while all slots are busy would wait in the queue of this worker,
+// although the server counts it as running and no idle worker can take it.
+// So it remembers which servers woke it and grabs them one at a time
+// (grabNext), the way libgearman does.
 func (worker *Worker) handleInPack(inpack *inPack) {
+	limited := worker.limit != nil
 	switch inpack.dataType {
+	case dtLost:
+		if limited {
+			worker.grabNext() // drops a grab on that connection, grabs the next server
+		}
 	case dtNoJob:
-		inpack.a.PreSleep()
+		if !limited {
+			inpack.a.PreSleep()
+			return
+		}
+		worker.grabAnswered(inpack)
+		if inpack.a.alive(inpack.epoch) {
+			inpack.a.PreSleep()
+		}
+		worker.grabNext()
 	case dtNoop:
-		inpack.a.Grab()
+		if !limited {
+			inpack.a.Grab()
+			return
+		}
+		if inpack.a.alive(inpack.epoch) {
+			worker.wakeUp(inpack.a)
+		}
+		worker.grabNext()
 	case dtJobAssign, dtJobAssignUniq:
+		if limited {
+			worker.grabAnswered(inpack)
+		}
+		if !inpack.a.alive(inpack.epoch) {
+			// The connection the job came on is lost: the server has
+			// already given it to another worker.
+			worker.err(fmt.Errorf("job %s skipped: its connection to %s was lost", inpack.handle, inpack.a.addr))
+			if limited {
+				worker.grabNext()
+			}
+			return
+		}
 		go func() {
 			if err := worker.exec(inpack); err != nil {
 				worker.err(err)
 			}
 		}()
-		if worker.limit != nil {
-			worker.limit <- true
+		if !limited {
+			inpack.a.Grab()
+			return
 		}
-		inpack.a.Grab()
+		worker.limit <- true
+		worker.wakeUp(inpack.a)
+		worker.grabNext()
 	case dtError:
 		worker.err(inpack.Err())
-		fallthrough
-	case dtEchoRes:
-		fallthrough
+		if limited && worker.grabbing == inpack.a && worker.grabEpoch == inpack.epoch {
+			// An error answers the outstanding grab too: go to sleep on
+			// that server and grab the next one.
+			worker.clearGrab()
+			if inpack.a.alive(inpack.epoch) {
+				inpack.a.PreSleep()
+			}
+			worker.grabNext()
+		}
+		worker.customeHandler(inpack)
 	default:
 		worker.customeHandler(inpack)
+	}
+}
+
+// wakeUp queues a for a grab, once.
+func (worker *Worker) wakeUp(a *agent) {
+	for _, w := range worker.wake {
+		if w == a {
+			return
+		}
+	}
+	worker.wake = append(worker.wake, a)
+}
+
+// grabAnswered clears the outstanding grab if inpack answers it.
+func (worker *Worker) grabAnswered(inpack *inPack) {
+	if worker.grabbing == inpack.a && worker.grabEpoch == inpack.epoch {
+		worker.clearGrab()
+	}
+}
+
+// setGrab records the outstanding grab and starts its answer deadline.
+func (worker *Worker) setGrab(a *agent, epoch uint64) {
+	worker.grabbing, worker.grabEpoch = a, epoch
+	worker.armGrab()
+}
+
+// armGrab (re)starts the answer deadline of the outstanding grab.
+func (worker *Worker) armGrab() {
+	worker.grabRx = worker.grabbing.rx.Load()
+	worker.grabTimer = time.NewTimer(worker.grabTimeout())
+	worker.grabDeadline = worker.grabTimer.C
+}
+
+// clearGrab forgets the outstanding grab and its deadline.
+func (worker *Worker) clearGrab() {
+	worker.grabbing = nil
+	if worker.grabTimer != nil {
+		worker.grabTimer.Stop()
+		worker.grabTimer = nil
+	}
+	worker.grabDeadline = nil
+}
+
+// grabExpired: the outstanding grab got no answer within GrabTimeout. If
+// bytes arrived on its connection meanwhile, the answer is on its way (a
+// large job on a slow link) and the deadline starts again. Otherwise the
+// server is dead or hung, and waiting longer would keep the other servers
+// from being grabbed. Closing the connection hands it to the lost-connection
+// path: a WorkerDisconnectError for the ErrorHandler, a late answer from that
+// connection is ignored, and the server requeues whatever it assigned on it.
+func (worker *Worker) grabExpired() {
+	a, epoch := worker.grabbing, worker.grabEpoch
+	if a != nil && a.alive(epoch) && a.rx.Load() != worker.grabRx {
+		worker.armGrab()
+		return
+	}
+	worker.clearGrab()
+	if a != nil && a.dropConn(epoch) {
+		worker.err(fmt.Errorf("grab on %s not answered within %s: connection closed", a.addr, worker.grabTimeout()))
+	}
+	worker.grabNext()
+}
+
+// grabNext sends the next grab of a limited worker: only if none is
+// outstanding, to the first woken server whose connection is up. A grab on
+// a connection that was lost since is forgotten: its answer never comes.
+// The caller guarantees a free slot (the Work loop only gets here after
+// worker.limit took the running job).
+func (worker *Worker) grabNext() {
+	if worker.grabbing != nil {
+		if worker.grabbing.alive(worker.grabEpoch) {
+			return
+		}
+		worker.clearGrab()
+	}
+	for len(worker.wake) > 0 {
+		a := worker.wake[0]
+		worker.wake = worker.wake[1:]
+		// A server that is down is woken again after its reconnect
+		// (PRE_SLEEP, then a NOOP if it has work).
+		if epoch, ok := a.grabNow(); ok {
+			worker.setGrab(a, epoch)
+			return
+		}
 	}
 }
 
@@ -174,8 +366,13 @@ func (worker *Worker) Ready() (err error) {
 	if len(worker.funcs) == 0 {
 		return ErrNoneFuncs
 	}
-	for _, a := range worker.agents {
+	for i, a := range worker.agents {
 		if err = a.Connect(); err != nil {
+			// Do not leave the servers connected so far behind: Close is
+			// a no-op before Work.
+			for _, c := range worker.agents[:i] {
+				c.disconnect()
+			}
 			return
 		}
 	}
@@ -201,12 +398,24 @@ func (worker *Worker) Work() {
 	worker.running = true
 	worker.Unlock()
 
-	for _, a := range worker.agents {
-		a.Grab()
+	if worker.limit != nil {
+		worker.wake = append([]*agent(nil), worker.agents...)
+		worker.grabNext()
+	} else {
+		for _, a := range worker.agents {
+			a.Grab()
+		}
 	}
-	var inpack *inPack
-	for inpack = range worker.in {
-		worker.handleInPack(inpack)
+	for {
+		select {
+		case inpack := <-worker.in:
+			worker.handleInPack(inpack)
+		case <-worker.grabDeadline:
+			worker.grabExpired()
+		case <-worker.quit:
+			worker.clearGrab()
+			return
+		}
 	}
 }
 
@@ -228,7 +437,7 @@ func (worker *Worker) Close() {
 			a.Close()
 		}
 		worker.running = false
-		close(worker.in)
+		close(worker.quit)
 	}
 }
 
@@ -297,18 +506,26 @@ func (worker *Worker) exec(inpack *inPack) (err error) {
 		}
 		outpack.handle = inpack.handle
 		outpack.data = r.data
-		inpack.a.Write(outpack)
+		// Only on the connection the job came on: after a reconnect the
+		// server has already given the job to another worker.
+		if sent, werr := inpack.a.writeIfAlive(inpack.epoch, outpack); !sent {
+			worker.err(fmt.Errorf("result of job %s dropped: its connection to %s was lost", inpack.handle, inpack.a.addr))
+		} else if werr != nil {
+			worker.err(fmt.Errorf("result of job %s not sent to %s: %w", inpack.handle, inpack.a.addr, werr))
+		}
 	}
 	return
 }
-func (worker *Worker) reRegisterFuncsForAgent(a *agent) {
+
+// funcOutpacks returns the CAN_DO packets of all functions, for a reconnect.
+func (worker *Worker) funcOutpacks() []*outPack {
 	worker.Lock()
 	defer worker.Unlock()
+	outpacks := make([]*outPack, 0, len(worker.funcs))
 	for funcname, f := range worker.funcs {
-		outpack := prepFuncOutpack(funcname, f.timeout)
-		a.write(outpack)
+		outpacks = append(outpacks, prepFuncOutpack(funcname, f.timeout))
 	}
-
+	return outpacks
 }
 
 // inner result
