@@ -17,7 +17,7 @@ const (
 const (
 	// DefaultGrabTimeout is the answer deadline of the outstanding grab of
 	// a limited worker when Worker.GrabTimeout is zero. A job server
-	// answers a grab within milliseconds; one that does not answer for this
+	// answers a grab within milliseconds; one that sends nothing for this
 	// long is dead or hung, and its connection is closed.
 	DefaultGrabTimeout = 15 * time.Second
 	// DefaultDialTimeout bounds every connect (Ready and Reconnect) when
@@ -44,7 +44,9 @@ type Worker struct {
 	// GrabTimeout: how long a limited worker waits for the answer to its
 	// outstanding grab before it closes that server's connection (the
 	// ErrorHandler then gets a WorkerDisconnectError, and the next server
-	// is grabbed). Zero means DefaultGrabTimeout. Set it before Work.
+	// is grabbed). While bytes keep arriving on that connection, as with a
+	// large job on a slow link, the deadline starts again. Zero means
+	// DefaultGrabTimeout. Set it before Work.
 	GrabTimeout time.Duration
 	// DialTimeout bounds every connect; zero means DefaultDialTimeout. Set
 	// it before Ready.
@@ -56,6 +58,7 @@ type Worker struct {
 	wake         []*agent // servers owed a grab: woken by a NOOP, or done with a job
 	grabbing     *agent   // the server with the outstanding grab, nil if none
 	grabEpoch    uint64   // the connection of agent grabbing the grab went out on
+	grabRx       uint64   // grabbing.rx when the deadline was (re)started
 	grabTimer    *time.Timer
 	grabDeadline <-chan time.Time // fires when the outstanding grab is overdue; nil without one
 }
@@ -290,6 +293,12 @@ func (worker *Worker) grabAnswered(inpack *inPack) {
 // setGrab records the outstanding grab and starts its answer deadline.
 func (worker *Worker) setGrab(a *agent, epoch uint64) {
 	worker.grabbing, worker.grabEpoch = a, epoch
+	worker.armGrab()
+}
+
+// armGrab (re)starts the answer deadline of the outstanding grab.
+func (worker *Worker) armGrab() {
+	worker.grabRx = worker.grabbing.rx.Load()
 	worker.grabTimer = time.NewTimer(worker.grabTimeout())
 	worker.grabDeadline = worker.grabTimer.C
 }
@@ -304,13 +313,19 @@ func (worker *Worker) clearGrab() {
 	worker.grabDeadline = nil
 }
 
-// grabExpired: the outstanding grab got no answer within GrabTimeout. Its
+// grabExpired: the outstanding grab got no answer within GrabTimeout. If
+// bytes arrived on its connection meanwhile, the answer is on its way (a
+// large job on a slow link) and the deadline starts again. Otherwise the
 // server is dead or hung, and waiting longer would keep the other servers
 // from being grabbed. Closing the connection hands it to the lost-connection
 // path: a WorkerDisconnectError for the ErrorHandler, a late answer from that
 // connection is ignored, and the server requeues whatever it assigned on it.
 func (worker *Worker) grabExpired() {
 	a, epoch := worker.grabbing, worker.grabEpoch
+	if a != nil && a.alive(epoch) && a.rx.Load() != worker.grabRx {
+		worker.armGrab()
+		return
+	}
 	worker.clearGrab()
 	if a != nil && a.dropConn(epoch) {
 		worker.err(fmt.Errorf("grab on %s not answered within %s: connection closed", a.addr, worker.grabTimeout()))

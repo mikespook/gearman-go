@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,9 @@ type agent struct {
 	// closed is set by Close: a reconnect after that is refused. Guarded by
 	// the agent's Mutex.
 	closed bool
+	// rx counts the bytes read from the server, over all connections: the
+	// grab deadline starts again while an answer is still arriving.
+	rx atomic.Uint64
 	// dial opens a connection; net.Dial, replaceable in tests.
 	dial func(network, address string) (net.Conn, error)
 }
@@ -64,11 +68,27 @@ func (a *agent) Connect() (err error) {
 	if err != nil {
 		return
 	}
-	a.rw = bufio.NewReadWriter(bufio.NewReader(a.conn),
-		bufio.NewWriter(a.conn))
+	a.rw = a.newRW(a.conn)
 	a.down.Store(false)
 	go a.work(a.epoch.Add(1), a.rw)
 	return
+}
+
+// newRW buffers conn; what is read from it counts in rx.
+func (a *agent) newRW(conn net.Conn) *bufio.ReadWriter {
+	return bufio.NewReadWriter(bufio.NewReader(rxCounter{conn, &a.rx}),
+		bufio.NewWriter(conn))
+}
+
+type rxCounter struct {
+	r io.Reader
+	n *atomic.Uint64
+}
+
+func (c rxCounter) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n.Add(uint64(n))
+	return n, err
 }
 
 // alive reports whether epoch is the agent's current connection and that
@@ -241,8 +261,7 @@ func (a *agent) reconnect() error {
 		a.conn.Close() // the lost connection
 	}
 	a.conn = conn
-	rw := bufio.NewReadWriter(bufio.NewReader(a.conn),
-		bufio.NewWriter(a.conn))
+	rw := a.newRW(a.conn)
 	a.rw = rw
 	epoch := a.epoch.Add(1)
 	a.down.Store(false)

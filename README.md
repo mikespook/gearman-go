@@ -189,7 +189,9 @@ connection "open" for about 15 minutes, and a hung server forever. The worker
 then closes that server's connection, reports `grab on <server> not answered
 within <timeout>` and a `WorkerDisconnectError` to the `ErrorHandler`, and
 grabs the next server. Without this deadline one silent server would keep the
-worker from all the others. An `ERROR` in reply to the grab also ends it: the
+worker from all the others. The deadline only catches a server that stays
+silent: while bytes keep arriving on that connection, as with a large job on a
+slow link, it starts again. An `ERROR` in reply to the grab also ends it: the
 worker goes to sleep on that server (`PRE_SLEEP`) and grabs the next one.
 
 ### Lost connections
@@ -234,7 +236,7 @@ No signatures change. New exported names: `worker.ErrClosed`, the fields
 | | before | now |
 |---|---|---|
 | limited worker, several servers | grabs on every server that wakes it, also during a job | at most one outstanding grab, only while a slot is free |
-| limited worker, grab without an answer | waits for it as long as the connection stays open | after `GrabTimeout` the connection is closed and the next server grabbed |
+| limited worker, grab without an answer | waits for it as long as the connection stays open | after `GrabTimeout` without a byte from that server the connection is closed and the next server grabbed |
 | limited worker, `ERROR` in reply to a grab | the worker stops grabbing | `PRE_SLEEP` on that server, next server grabbed |
 | limited worker, after `Reconnect` | sends `GRAB_JOB` | sends `PRE_SLEEP`; the server wakes it with a `NOOP` when it has work |
 | job or result of a lost connection | run and sent anyway | dropped, reported to the `ErrorHandler` |

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -820,5 +821,80 @@ func TestJobUpdatesOfStaleJobAreNotSent(t *testing.T) {
 	case p := <-written:
 		t.Errorf("%d bytes written for a stale job", len(p))
 	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// A job whose JOB_ASSIGN takes longer than GrabTimeout to arrive (a large
+// payload on a slow link) is not a silent server: while bytes keep coming
+// the deadline starts again, and the job runs.
+func TestSlowJobAssignIsNotAGrabTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	payload := strings.Repeat("x", 2000)
+	results := make(chan string, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		head := make([]byte, 12)
+		assigned := false
+		for {
+			if _, err := io.ReadFull(c, head); err != nil {
+				return
+			}
+			body := make([]byte, binary.BigEndian.Uint32(head[8:12]))
+			if _, err := io.ReadFull(c, body); err != nil {
+				return
+			}
+			switch binary.BigEndian.Uint32(head[4:8]) {
+			case dtGrabJob, dtGrabJobUniq:
+				if assigned {
+					c.Write(resPacket(dtNoJob, nil))
+					break
+				}
+				assigned = true
+				// The header with the first piece, then 20 pieces 25 ms
+				// apart: about 500 ms, five times the grab timeout.
+				p := resPacket(dtJobAssignUniq, []byte("H:slow\x00fn\x00\x00"+payload))
+				step := (len(p) - 12) / 20
+				c.Write(p[:12+step])
+				for i := 12 + step; i < len(p); i += step {
+					time.Sleep(25 * time.Millisecond)
+					end := i + step
+					if end > len(p) {
+						end = len(p)
+					}
+					c.Write(p[i:end])
+				}
+			case dtWorkComplete:
+				handle, data, _ := bytes.Cut(body, []byte{0})
+				results <- string(handle) + " " + string(data)
+			}
+		}
+	}()
+	errCh := make(chan error, 16)
+	startWorkerWith(t, func(w *Worker) { w.GrabTimeout = 100 * time.Millisecond },
+		func(j Job) ([]byte, error) { return []byte(strconv.Itoa(len(j.Data()))), nil },
+		errCh, &fakeServer{addr: ln.Addr().String()})
+	select {
+	case r := <-results:
+		if r != "H:slow 2000" {
+			t.Errorf("result = %q", r)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow job did not run")
+	}
+	for {
+		select {
+		case e := <-errCh:
+			t.Errorf("error: %v", e)
+		default:
+			return
+		}
 	}
 }
