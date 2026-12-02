@@ -931,3 +931,30 @@ func TestBlockingErrorHandlerDoesNotHoldTheGrab(t *testing.T) {
 		t.Errorf("result at B = %+v", r)
 	}
 }
+
+// A result that cannot be written is reported to the ErrorHandler.
+func TestFailedResultWriteIsReported(t *testing.T) {
+	w := New(Unlimited)
+	w.running = true
+	errs := make(chan error, 2)
+	w.ErrorHandler = func(e error) { errs <- e }
+	a, _ := newAgent("tcp", "127.0.0.1:1", w)
+	server, client := net.Pipe()
+	server.Close() // every write fails
+	a.conn = client
+	a.rw = bufio.NewReadWriter(bufio.NewReader(client), bufio.NewWriter(client))
+	a.epoch.Store(1)
+	w.funcs["fn"] = &jobFunc{f: func(Job) ([]byte, error) { return []byte("ok"), nil }}
+
+	if err := w.exec(&inPack{dataType: dtJobAssignUniq, handle: "H:1", fn: "fn", a: a, epoch: 1}); err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+	select {
+	case e := <-errs:
+		if !strings.Contains(e.Error(), "H:1 not sent") || !errors.Is(e, io.ErrClosedPipe) {
+			t.Errorf("error = %v", e)
+		}
+	default:
+		t.Error("failed write of the result not reported")
+	}
+}

@@ -508,8 +508,10 @@ func (worker *Worker) exec(inpack *inPack) (err error) {
 		outpack.data = r.data
 		// Only on the connection the job came on: after a reconnect the
 		// server has already given the job to another worker.
-		if sent, werr := inpack.a.writeIfAlive(inpack.epoch, outpack); !sent && werr == nil {
+		if sent, werr := inpack.a.writeIfAlive(inpack.epoch, outpack); !sent {
 			worker.err(fmt.Errorf("result of job %s dropped: its connection to %s was lost", inpack.handle, inpack.a.addr))
+		} else if werr != nil {
+			worker.err(fmt.Errorf("result of job %s not sent to %s: %w", inpack.handle, inpack.a.addr, werr))
 		}
 	}
 	return
